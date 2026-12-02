@@ -90,6 +90,14 @@ async def klik_aman(page, locator, nama_langkah):
     print(f"[{nama_langkah}] URL sekarang: {page.url}", flush=True)
 
 
+async def isi_input_aman(locator, teks):
+    """Klik dan hapus atribut readonly sebelum mengisi kolom form."""
+    await locator.scroll_into_view_if_needed()
+    await locator.click(force=True)
+    await locator.evaluate("el => el.removeAttribute('readonly')")
+    await locator.fill(teks)
+
+
 async def navigasi_ke_form(page):
     print("1. Membuka https://www.vpnjantit.com/ ...", flush=True)
     await page.goto(URL_AWAL, wait_until="domcontentloaded", timeout=45000)
@@ -175,13 +183,13 @@ async def isi_dan_kirim(page, url_form, api_key):
 
         await bersihkan_iklan(page)
 
-        input_user = page.locator('input[placeholder="myvpn123"], input[name*="user" i]').first
+        input_user = page.locator('#cv-user, input[placeholder="myvpn123"], input[name*="user" i]').first
         await input_user.wait_for(state="visible", timeout=25000)
-        input_pass = page.locator('input[placeholder="Password"], input[name*="pass" i]').first
+        input_pass = page.locator('#cv-pass, input[placeholder="Password"], input[name*="pass" i]').first
 
-        await input_user.fill(USERNAME)
+        await isi_input_aman(input_user, USERNAME)
         await page.wait_for_timeout(500)
-        await input_pass.fill(PASSWORD)
+        await isi_input_aman(input_pass, PASSWORD)
         await page.wait_for_timeout(800)
         await page.screenshot(path=f"vj_2_form_coba{percobaan}.png", full_page=True)
 
