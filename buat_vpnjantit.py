@@ -1,19 +1,76 @@
 import asyncio
 import os
+import re
 from urllib.parse import urljoin
 from patchright.async_api import async_playwright
 from hcaptcha_challenger import AgentV, AgentConfig
 
 URL_AWAL = "https://www.vpnjantit.com/"
+URL_SERVER_ID = "https://www.vpnjantit.com/free-ssh-indonesia"
 TARGET_HOST = "indo9.vpnjantit.com"
 USERNAME = "has7777"
 PASSWORD = "has7777"
-TARGET_MODEL = "gemini-3.5-flash-lite"
-MAX_COBA_CAPTCHA = 3
+FALLBACK_MODEL = "gemini-3.5-flash-lite"
+MAX_COBA_CAPTCHA = 4
+
+
+def pilih_model_terbaik(api_key):
+    """Cari model Gemini aktif yang lebih kuat dari flash-lite agar tebakan gambar lebih akurat."""
+    try:
+        from google import genai
+        client = genai.Client(api_key=api_key)
+        daftar_raw = []
+        for m in client.models.list():
+            nama = getattr(m, "name", "")
+            if nama.startswith("models/"):
+                nama = nama[len("models/"):]
+            if not nama.startswith("gemini-"):
+                continue
+            rendah = nama.lower()
+            kata_tolak = (
+                "embedding", "tts", "audio", "live", "image", "veo",
+                "imagen", "robotics", "computer", "aqa", "1.5", "2.0", "2.5-flash"
+            )
+            if any(k in rendah for k in kata_tolak):
+                continue
+            daftar_raw.append(nama)
+
+        print(f"[Model] Kandidat ditemukan: {daftar_raw[:15]}", flush=True)
+
+        def skor_model(nama):
+            rendah = nama.lower()
+            cocok = re.search(r"gemini-(\d+(?:\.\d+)?)", rendah)
+            versi = float(cocok.group(1)) if cocok else 0.0
+            if "flash" in rendah and "lite" not in rendah:
+                tier = 3
+            elif "pro" in rendah:
+                tier = 2
+            elif "flash-lite" in rendah:
+                tier = 1
+            else:
+                tier = 0
+            stabil = 0 if ("preview" in rendah or "exp" in rendah) else 1
+            return (tier, versi, stabil)
+
+        kandidat = sorted(set(daftar_raw), key=skor_model, reverse=True)
+        if FALLBACK_MODEL not in kandidat:
+            kandidat.append(FALLBACK_MODEL)
+
+        for model_coba in kandidat[:6]:
+            try:
+                client.models.generate_content(model=model_coba, contents="OK")
+                print(f"[Model] Terpilih & terverifikasi aktif: {model_coba}", flush=True)
+                return model_coba
+            except Exception as e:
+                print(f"[Model] Lewati {model_coba}: {str(e)[:120]}", flush=True)
+    except Exception as e:
+        print(f"[Model] Gagal cek daftar model ({e}), pakai default {FALLBACK_MODEL}", flush=True)
+
+    return FALLBACK_MODEL
 
 
 def paksa_model_gemini(target_model):
-    """Alihkan model Gemini lama (seperti gemini-2.5-flash) ke model baru yang aktif."""
+    """Alihkan model Gemini lama (seperti gemini-2.5-flash) ke model aktif yang terpilih."""
     try:
         import google.genai.models as genai_models
     except Exception as e:
@@ -22,7 +79,6 @@ def paksa_model_gemini(target_model):
 
     def ganti_jika_perlu(nilai):
         if isinstance(nilai, str) and "gemini-" in nilai and target_model not in nilai:
-            print(f"[Patch Model] Mengalihkan {nilai} -> {target_model}", flush=True)
             return target_model
         return nilai
 
@@ -137,46 +193,27 @@ async def isi_input_aman(locator, teks):
     await locator.fill(teks)
 
 
-async def navigasi_ke_form(page):
-    print("1. Membuka https://www.vpnjantit.com/ ...", flush=True)
-    await page.goto(URL_AWAL, wait_until="domcontentloaded", timeout=45000)
+async def buka_halaman_form(page):
+    """Buka daftar server SSH Indonesia lalu klik Indonesia 9 agar sesi & widget hCaptcha selalu bersih."""
+    print(f"Membuka daftar server Indonesia: {URL_SERVER_ID}", flush=True)
+    await page.goto(URL_SERVER_ID, wait_until="domcontentloaded", timeout=45000)
     await page.wait_for_timeout(3000)
     await bersihkan_iklan(page)
-    print(f"URL awal termuat: {page.url}", flush=True)
 
-    menu_free_vpn = page.get_by_text("Free VPN", exact=True).first
-    if not await menu_free_vpn.is_visible():
-        tombol_menu = page.locator("header button, nav button").last
-        if await tombol_menu.is_visible():
-            await tombol_menu.click(force=True)
-            await page.wait_for_timeout(1000)
-
-    print("2. Klik menu Free VPN -> Free SSH Tunnel...", flush=True)
-    try:
-        await menu_free_vpn.hover(timeout=3000)
-        await page.wait_for_timeout(500)
-    except Exception:
-        pass
-    await menu_free_vpn.click(force=True)
-    await page.wait_for_timeout(1000)
-
-    link_ssh = page.locator('a:has-text("Free SSH Tunnel"):visible').first
-    if await link_ssh.count() == 0:
-        link_ssh = page.locator('a:has-text("Free SSH Tunnel"), a:has-text("SSH Tunnel")').first
-    await klik_aman(page, link_ssh, "Free SSH Tunnel")
-
-    print("3. Klik Select Indonesia...", flush=True)
-    tombol_id = page.locator(
-        'a:has-text("Select Indonesia"), button:has-text("Select Indonesia")'
-    ).first
-    await tombol_id.wait_for(state="visible", timeout=25000)
-    await klik_aman(page, tombol_id, "Select Indonesia")
-    await page.screenshot(path="vj_1_daftar_server.png", full_page=False)
-
-    print(f"4. Mencari server {TARGET_HOST} (Indonesia 9)...", flush=True)
     tombol_langsung = page.locator(
         'a[href*="indo9" i]:has-text("Create"), a[href*="indonesia-9" i]:has-text("Create")'
     ).first
+
+    if await tombol_langsung.count() == 0:
+        # Cadangan: lewat halaman depan jika akses langsung dialihkan
+        print("Server Indonesia 9 belum terlihat, coba lewat halaman utama...", flush=True)
+        await page.goto(URL_AWAL, wait_until="domcontentloaded", timeout=45000)
+        await page.wait_for_timeout(3000)
+        await bersihkan_iklan(page)
+        await page.goto(URL_SERVER_ID, wait_until="domcontentloaded", timeout=45000)
+        await page.wait_for_timeout(3000)
+        await bersihkan_iklan(page)
+
     if await tombol_langsung.count() > 0:
         tombol_pilih_server = tombol_langsung
     else:
@@ -193,8 +230,6 @@ async def navigasi_ke_form(page):
         ).first
 
     await klik_aman(page, tombol_pilih_server, "Pilih Indonesia 9")
-
-    print(f"URL halaman formulir: {page.url}", flush=True)
     return page.url
 
 
@@ -211,19 +246,25 @@ async def cek_token_hcaptcha(page):
         return False
 
 
-async def isi_dan_kirim(page, url_form, api_key):
+def buat_agent_config(api_key, target_model):
     agent_config = AgentConfig(GEMINI_API_KEY=api_key)
     for nama_field, nilai in list(vars(agent_config).items()):
         if isinstance(nilai, str) and "gemini-" in nilai.lower():
-            object.__setattr__(agent_config, nama_field, TARGET_MODEL)
-            print(f"[Config] {nama_field}: {nilai} -> {TARGET_MODEL}", flush=True)
+            object.__setattr__(agent_config, nama_field, target_model)
+    return agent_config
 
-    for percobaan in range(1, MAX_COBA_CAPTCHA + 1):
-        print(f"\n=== PERCOBAAN FORM & HCAPTCHA KE-{percobaan} ===", flush=True)
-        if percobaan > 1:
-            await page.reload(wait_until="load", timeout=45000)
-            await page.wait_for_timeout(3000)
 
+async def jalankan_satu_percobaan(browser, percobaan, api_key, target_model):
+    print(f"\n=== PERCOBAAN KE-{percobaan} (SESI BROWSER BARU) ===", flush=True)
+    context = await browser.new_context(
+        viewport={"width": 1280, "height": 800},
+        locale="en-US",
+        timezone_id="Asia/Jakarta",
+    )
+    page = await context.new_page()
+
+    try:
+        await buka_halaman_form(page)
         await bersihkan_iklan(page)
 
         input_user = page.locator('#cv-user, input[placeholder="myvpn123"], input[name*="user" i]').first
@@ -235,20 +276,16 @@ async def isi_dan_kirim(page, url_form, api_key):
         await isi_input_aman(input_pass, PASSWORD)
         await page.wait_for_timeout(800)
 
-        # Pastikan kotak hCaptcha sudah termuat di layar
-        try:
-            wadah_captcha = page.locator('.h-captcha, iframe[src*="hcaptcha.com"]').first
-            await wadah_captcha.scroll_into_view_if_needed(timeout=10000)
-            await page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first.wait_for(
-                state="visible", timeout=15000
-            )
-        except Exception as e:
-            print(f"Peringatan menunggu iframe hCaptcha: {e}", flush=True)
-
+        # Pastikan iframe checkbox hCaptcha sudah muncul sebelum solver bekerja
+        iframe_cb = page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first
+        await iframe_cb.wait_for(state="visible", timeout=20000)
+        await iframe_cb.scroll_into_view_if_needed()
+        await page.wait_for_timeout(800)
         await page.screenshot(path=f"vj_2_form_coba{percobaan}.png", full_page=True)
 
-        print(f"Memecahkan hCaptcha dengan Gemini AI Solver ({TARGET_MODEL})...", flush=True)
+        print(f"Memecahkan hCaptcha dengan Gemini AI Solver ({target_model})...", flush=True)
         try:
+            agent_config = buat_agent_config(api_key, target_model)
             agent = AgentV(page=page, agent_config=agent_config)
             await agent.robotic_arm.click_checkbox()
             await agent.wait_for_challenge()
@@ -277,8 +314,17 @@ async def isi_dan_kirim(page, url_form, api_key):
             return True
 
         print(f"Token hCaptcha belum terisi pada percobaan ke-{percobaan}.", flush=True)
+        return False
 
-    return False
+    except Exception as e:
+        print(f"Error pada percobaan ke-{percobaan}: {e}", flush=True)
+        try:
+            await page.screenshot(path=f"vj_error_coba{percobaan}.png", full_page=True)
+        except Exception:
+            pass
+        return False
+    finally:
+        await context.close()
 
 
 async def main():
@@ -286,29 +332,18 @@ async def main():
     if not api_key:
         raise SystemExit("ERROR: Secret GEMINI_API_KEY belum ditambahkan di GitHub Secrets.")
 
-    paksa_model_gemini(TARGET_MODEL)
+    target_model = pilih_model_terbaik(api_key)
+    paksa_model_gemini(target_model)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
-        context = await browser.new_context(
-            viewport={"width": 1280, "height": 800},
-            locale="en-US",
-            timezone_id="Asia/Jakarta",
-        )
-        page = await context.new_page()
-
         try:
-            url_form = await navigasi_ke_form(page)
-            sukses = await isi_dan_kirim(page, url_form, api_key)
-            if not sukses:
-                raise SystemExit("GAGAL: hCaptcha belum berhasil dipecahkan setelah beberapa percobaan.")
-        except Exception as e:
-            print(f"TERJADI ERROR: {e}", flush=True)
-            try:
-                await page.screenshot(path="vj_error.png", full_page=True)
-            except Exception:
-                pass
-            raise
+            for percobaan in range(1, MAX_COBA_CAPTCHA + 1):
+                sukses = await jalankan_satu_percobaan(browser, percobaan, api_key, target_model)
+                if sukses:
+                    print("\nSELESAI: Akun VPNJantit berhasil diproses!", flush=True)
+                    return
+            raise SystemExit("GAGAL: hCaptcha belum berhasil dipecahkan setelah beberapa percobaan.")
         finally:
             await browser.close()
 
