@@ -1,0 +1,39 @@
+name: Auto Create VPNJantit SSH ID9
+
+on:
+  workflow_dispatch:
+
+jobs:
+  buat-vpnjantit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Patchright & hCaptcha Challenger
+        run: |
+          pip install --upgrade pip
+          pip install patchright hcaptcha-challenger
+          patchright install chromium
+          patchright install-deps chromium
+
+      - name: Jalankan skrip VPNJantit
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python buat_vpnjantit.py
+
+      - name: Simpan screenshot hasil
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-vpnjantit
+          path: "vj_*.png"
+          retention-days: 3
