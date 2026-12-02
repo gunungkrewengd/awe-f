@@ -20,7 +20,7 @@ jobs:
       - name: Install Patchright & hCaptcha Challenger
         run: |
           pip install --upgrade pip
-          pip install patchright hcaptcha-challenger
+          pip install patchright hcaptcha-challenger pyyaml
           patchright install chromium
           patchright install-deps chromium
 
