@@ -15,7 +15,7 @@ MAX_COBA_CAPTCHA = 4
 
 
 def pilih_model_terbaik(api_key):
-    """Cari model Gemini aktif yang lebih kuat dari flash-lite agar tebakan gambar lebih akurat."""
+    """Cari model Gemini aktif terkuat (prioritas seri gemini-4 dan flash non-lite)."""
     try:
         from google import genai
         client = genai.Client(api_key=api_key)
@@ -29,19 +29,22 @@ def pilih_model_terbaik(api_key):
             rendah = nama.lower()
             kata_tolak = (
                 "embedding", "tts", "audio", "live", "image", "veo",
-                "imagen", "robotics", "computer", "aqa", "1.5", "2.0", "2.5-flash"
+                "imagen", "robotics", "computer", "aqa", "nano-banana",
+                "1.5", "2.0", "2.5-flash", "2.5-pro"
             )
             if any(k in rendah for k in kata_tolak):
                 continue
             daftar_raw.append(nama)
 
-        print(f"[Model] Kandidat ditemukan: {daftar_raw[:15]}", flush=True)
+        print(f"[Model] Kandidat ditemukan: {daftar_raw}", flush=True)
 
         def skor_model(nama):
             rendah = nama.lower()
             cocok = re.search(r"gemini-(\d+(?:\.\d+)?)", rendah)
             versi = float(cocok.group(1)) if cocok else 0.0
-            if "flash" in rendah and "lite" not in rendah:
+            if versi >= 4.0:
+                tier = 4
+            elif "flash" in rendah and "lite" not in rendah:
                 tier = 3
             elif "pro" in rendah:
                 tier = 2
@@ -50,13 +53,13 @@ def pilih_model_terbaik(api_key):
             else:
                 tier = 0
             stabil = 0 if ("preview" in rendah or "exp" in rendah) else 1
-            return (tier, versi, stabil)
+            return (tier, versi, stabil, nama)
 
         kandidat = sorted(set(daftar_raw), key=skor_model, reverse=True)
         if FALLBACK_MODEL not in kandidat:
             kandidat.append(FALLBACK_MODEL)
 
-        for model_coba in kandidat[:6]:
+        for model_coba in kandidat:
             try:
                 client.models.generate_content(model=model_coba, contents="OK")
                 print(f"[Model] Terpilih & terverifikasi aktif: {model_coba}", flush=True)
@@ -157,7 +160,7 @@ async def bersihkan_iklan(page):
 
 
 async def klik_aman(page, locator, nama_langkah):
-    """Klik tombol/link; jika gagal pindah halaman atau kena iklan vignette, langsung buka URL href-nya."""
+    """Klik tombol/link; jika kena iklan vignette, tutup atau buka tujuan dengan Referer asli."""
     await bersihkan_iklan(page)
     url_sebelum = page.url
     href = await locator.get_attribute("href")
@@ -170,6 +173,20 @@ async def klik_aman(page, locator, nama_langkah):
 
     await page.wait_for_timeout(3000)
 
+    if "#google_vignette" in page.url:
+        print(f"[{nama_langkah}] Terkena #google_vignette, mencoba tekan Escape & klik ulang...", flush=True)
+        try:
+            await page.keyboard.press("Escape")
+            await page.wait_for_timeout(1000)
+            await bersihkan_iklan(page)
+            if "#google_vignette" in page.url:
+                await page.go_back(wait_until="domcontentloaded", timeout=15000)
+                await page.wait_for_timeout(1500)
+                await locator.click(force=True, timeout=5000)
+                await page.wait_for_timeout(3000)
+        except Exception:
+            pass
+
     if (
         href
         and not href.startswith("#")
@@ -177,8 +194,8 @@ async def klik_aman(page, locator, nama_langkah):
         and (page.url == url_sebelum or "#google_vignette" in page.url)
     ):
         tujuan = urljoin(url_sebelum, href)
-        print(f"[{nama_langkah}] Belum berpindah ({page.url}), langsung buka: {tujuan}", flush=True)
-        await page.goto(tujuan, wait_until="domcontentloaded", timeout=45000)
+        print(f"[{nama_langkah}] Lanjut buka dengan Referer: {tujuan}", flush=True)
+        await page.goto(tujuan, referer=url_sebelum, wait_until="load", timeout=45000)
         await page.wait_for_timeout(3000)
 
     await bersihkan_iklan(page)
@@ -205,12 +222,11 @@ async def buka_halaman_form(page):
     ).first
 
     if await tombol_langsung.count() == 0:
-        # Cadangan: lewat halaman depan jika akses langsung dialihkan
         print("Server Indonesia 9 belum terlihat, coba lewat halaman utama...", flush=True)
         await page.goto(URL_AWAL, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(3000)
         await bersihkan_iklan(page)
-        await page.goto(URL_SERVER_ID, wait_until="domcontentloaded", timeout=45000)
+        await page.goto(URL_SERVER_ID, referer=URL_AWAL, wait_until="domcontentloaded", timeout=45000)
         await page.wait_for_timeout(3000)
         await bersihkan_iklan(page)
 
@@ -278,7 +294,23 @@ async def jalankan_satu_percobaan(browser, percobaan, api_key, target_model):
 
         # Pastikan iframe checkbox hCaptcha sudah muncul sebelum solver bekerja
         iframe_cb = page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first
-        await iframe_cb.wait_for(state="visible", timeout=20000)
+        try:
+            await iframe_cb.wait_for(state="visible", timeout=15000)
+        except Exception:
+            info_form = await page.evaluate(
+                """() => {
+                    const iframes = Array.from(document.querySelectorAll('iframe')).map(f => f.src).filter(Boolean);
+                    const hdiv = document.querySelector('.h-captcha');
+                    return {
+                        ada_div_hcaptcha: Boolean(hdiv),
+                        iframes: iframes.slice(0, 8),
+                        cuplikan: (document.body.innerText || '').slice(0, 400)
+                    };
+                }"""
+            )
+            print(f"[Diagnostik] hCaptcha tidak muncul: {info_form}", flush=True)
+            raise
+
         await iframe_cb.scroll_into_view_if_needed()
         await page.wait_for_timeout(800)
         await page.screenshot(path=f"vj_2_form_coba{percobaan}.png", full_page=True)
