@@ -8,7 +8,46 @@ URL_AWAL = "https://www.vpnjantit.com/"
 TARGET_HOST = "indo9.vpnjantit.com"
 USERNAME = "has7777"
 PASSWORD = "has7777"
+TARGET_MODEL = "gemini-3.5-flash-lite"
 MAX_COBA_CAPTCHA = 3
+
+
+def paksa_model_gemini(target_model):
+    """Alihkan model Gemini lama (seperti gemini-2.5-flash) ke model baru yang aktif."""
+    try:
+        import google.genai.models as genai_models
+    except Exception as e:
+        print(f"[Patch Model] Gagal import google.genai.models: {e}", flush=True)
+        return
+
+    def ganti_jika_perlu(nilai):
+        if isinstance(nilai, str) and "gemini-" in nilai and target_model not in nilai:
+            print(f"[Patch Model] Mengalihkan {nilai} -> {target_model}", flush=True)
+            return target_model
+        return nilai
+
+    def bungkus_sync(func):
+        def wrapper(self, *args, **kwargs):
+            if "model" in kwargs:
+                kwargs["model"] = ganti_jika_perlu(kwargs["model"])
+            elif args:
+                args = (ganti_jika_perlu(args[0]), *args[1:])
+            return func(self, *args, **kwargs)
+        return wrapper
+
+    def bungkus_async(func):
+        async def wrapper(self, *args, **kwargs):
+            if "model" in kwargs:
+                kwargs["model"] = ganti_jika_perlu(kwargs["model"])
+            elif args:
+                args = (ganti_jika_perlu(args[0]), *args[1:])
+            return await func(self, *args, **kwargs)
+        return wrapper
+
+    if hasattr(genai_models, "Models") and hasattr(genai_models.Models, "generate_content"):
+        genai_models.Models.generate_content = bungkus_sync(genai_models.Models.generate_content)
+    if hasattr(genai_models, "AsyncModels") and hasattr(genai_models.AsyncModels, "generate_content"):
+        genai_models.AsyncModels.generate_content = bungkus_async(genai_models.AsyncModels.generate_content)
 
 
 async def bersihkan_iklan(page):
@@ -174,11 +213,15 @@ async def cek_token_hcaptcha(page):
 
 async def isi_dan_kirim(page, url_form, api_key):
     agent_config = AgentConfig(GEMINI_API_KEY=api_key)
+    for nama_field, nilai in list(vars(agent_config).items()):
+        if isinstance(nilai, str) and "gemini-" in nilai.lower():
+            object.__setattr__(agent_config, nama_field, TARGET_MODEL)
+            print(f"[Config] {nama_field}: {nilai} -> {TARGET_MODEL}", flush=True)
 
     for percobaan in range(1, MAX_COBA_CAPTCHA + 1):
         print(f"\n=== PERCOBAAN FORM & HCAPTCHA KE-{percobaan} ===", flush=True)
         if percobaan > 1:
-            await page.goto(url_form, wait_until="domcontentloaded", timeout=45000)
+            await page.reload(wait_until="load", timeout=45000)
             await page.wait_for_timeout(3000)
 
         await bersihkan_iklan(page)
@@ -191,9 +234,20 @@ async def isi_dan_kirim(page, url_form, api_key):
         await page.wait_for_timeout(500)
         await isi_input_aman(input_pass, PASSWORD)
         await page.wait_for_timeout(800)
+
+        # Pastikan kotak hCaptcha sudah termuat di layar
+        try:
+            wadah_captcha = page.locator('.h-captcha, iframe[src*="hcaptcha.com"]').first
+            await wadah_captcha.scroll_into_view_if_needed(timeout=10000)
+            await page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first.wait_for(
+                state="visible", timeout=15000
+            )
+        except Exception as e:
+            print(f"Peringatan menunggu iframe hCaptcha: {e}", flush=True)
+
         await page.screenshot(path=f"vj_2_form_coba{percobaan}.png", full_page=True)
 
-        print("Memecahkan hCaptcha dengan Gemini AI Solver...", flush=True)
+        print(f"Memecahkan hCaptcha dengan Gemini AI Solver ({TARGET_MODEL})...", flush=True)
         try:
             agent = AgentV(page=page, agent_config=agent_config)
             await agent.robotic_arm.click_checkbox()
@@ -231,6 +285,8 @@ async def main():
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise SystemExit("ERROR: Secret GEMINI_API_KEY belum ditambahkan di GitHub Secrets.")
+
+    paksa_model_gemini(TARGET_MODEL)
 
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
