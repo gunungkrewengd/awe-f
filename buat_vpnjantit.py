@@ -120,21 +120,31 @@ async def navigasi_ke_form(page):
 
     print("3. Klik Select Indonesia...", flush=True)
     tombol_id = page.locator(
-        'a:has-text("Select Indonesia"), button:has-text("Select Indonesia"), a[href*="indonesia" i]'
+        'a:has-text("Select Indonesia"), button:has-text("Select Indonesia")'
     ).first
-    await tombol_id.wait_for(state="attached", timeout=25000)
+    await tombol_id.wait_for(state="visible", timeout=25000)
     await klik_aman(page, tombol_id, "Select Indonesia")
     await page.screenshot(path="vj_1_daftar_server.png", full_page=False)
 
     print(f"4. Mencari server {TARGET_HOST} (Indonesia 9)...", flush=True)
-    kartu_server = page.locator(f'div:has-text("{TARGET_HOST}")').filter(
-        has=page.locator('a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")')
-    ).last
-    await kartu_server.wait_for(state="attached", timeout=25000)
-
-    tombol_pilih_server = kartu_server.locator(
-        'a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")'
+    tombol_langsung = page.locator(
+        'a[href*="indo9" i]:has-text("Create"), a[href*="indonesia-9" i]:has-text("Create")'
     ).first
+    if await tombol_langsung.count() > 0:
+        tombol_pilih_server = tombol_langsung
+    else:
+        kartu_server = page.locator(
+            f'div:has-text("{TARGET_HOST}"), article:has-text("{TARGET_HOST}"), section:has-text("{TARGET_HOST}")'
+        ).filter(
+            has=page.locator(
+                'a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")'
+            )
+        ).last
+        await kartu_server.wait_for(state="attached", timeout=25000)
+        tombol_pilih_server = kartu_server.locator(
+            'a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")'
+        ).first
+
     await klik_aman(page, tombol_pilih_server, "Pilih Indonesia 9")
 
     print(f"URL halaman formulir: {page.url}", flush=True)
