@@ -302,87 +302,82 @@ async def cek_token_turnstile(page):
         return False
 
 
-async def hitung_target_klik_turnstile(page):
-    """Hitung koordinat kotak centang Turnstile secara akurat (memperhitungkan perataan <center>)."""
-    kandidat_selector = [
-        ".cf-turnstile > div > div",
-        ".cf-turnstile > div",
-        ".cf-turnstile",
-    ]
-    box_terbaik = None
-    info_box = {}
+async def klik_frame_turnstile(page):
+    """Cari frame challenges.cloudflare.com secara langsung dan klik kotak centangnya."""
+    frame_cf = None
+    for f in page.frames:
+        if "challenges.cloudflare.com" in (f.url or ""):
+            frame_cf = f
+            break
 
-    for sel in kandidat_selector:
-        loc = page.locator(sel).first
-        if await loc.count() > 0:
-            try:
-                box = await loc.bounding_box()
-                if box and box["width"] > 0 and box["height"] > 0:
-                    info_box[sel] = {
-                        "x": round(box["x"], 1),
-                        "y": round(box["y"], 1),
-                        "w": round(box["width"], 1),
-                        "h": round(box["height"], 1),
-                    }
-                    # Widget Turnstile standar berukuran ~300x65
-                    if box_terbaik is None and 200 <= box["width"] <= 360 and box["height"] >= 45:
-                        box_terbaik = box
-            except Exception:
-                pass
+    if not frame_cf:
+        print("[Turnstile] Frame challenges.cloudflare.com belum ditemukan di page.frames", flush=True)
+        return False
 
-    print(f"[Turnstile] Ukuran elemen: {info_box}", flush=True)
+    print(f"[Turnstile] Frame ditemukan: {frame_cf.url[:80]}...", flush=True)
 
-    if box_terbaik is None:
-        loc = page.locator(".cf-turnstile").first
-        box_terbaik = await loc.bounding_box()
+    # Cara 1: Klik langsung checkbox di dalam frame
+    for sel in ('input[type="checkbox"]', 'label.cb-lb', '.cb-lb', 'span.mark'):
+        try:
+            el = frame_cf.locator(sel).first
+            if await el.count() > 0:
+                box = await el.bounding_box()
+                if box and box["width"] > 0:
+                    tx = box["x"] + box["width"] / 2
+                    ty = box["y"] + box["height"] / 2
+                    print(f"[Turnstile] Klik elemen {sel} di ({tx:.1f}, {ty:.1f})", flush=True)
+                    await page.mouse.move(tx - 35, ty + 15, steps=10)
+                    await page.wait_for_timeout(150)
+                    await page.mouse.move(tx, ty, steps=10)
+                    await page.wait_for_timeout(120)
+                    await page.mouse.click(tx, ty)
+                    return True
+        except Exception:
+            pass
 
-    if not box_terbaik:
-        return []
+    # Cara 2: Klik berdasarkan koordinat elemen iframe-nya langsung
+    try:
+        fe = await frame_cf.frame_element()
+        box = await fe.bounding_box()
+        if box and box["width"] > 0:
+            tx = box["x"] + 28
+            ty = box["y"] + box["height"] / 2
+            print(f"[Turnstile] Klik via frame_element di ({tx:.1f}, {ty:.1f}) | box={box}", flush=True)
+            await page.mouse.move(tx - 35, ty + 15, steps=10)
+            await page.wait_for_timeout(150)
+            await page.mouse.move(tx, ty, steps=10)
+            await page.wait_for_timeout(120)
+            await page.mouse.click(tx, ty)
+            return True
+    except Exception as e:
+        print(f"[Turnstile] Gagal ambil frame_element: {e}", flush=True)
 
-    y_tengah = box_terbaik["y"] + (box_terbaik["height"] / 2)
-
-    if box_terbaik["width"] > 340:
-        # Widget 300px berada di tengah container karena tag <center>
-        kiri_tengah = box_terbaik["x"] + (box_terbaik["width"] - 300) / 2
-        return [
-            (kiri_tengah + 28, y_tengah),
-            (kiri_tengah + 36, y_tengah),
-            (box_terbaik["x"] + 28, y_tengah),
-        ]
-    else:
-        return [
-            (box_terbaik["x"] + 28, y_tengah),
-            (box_terbaik["x"] + 36, y_tengah),
-        ]
+    return False
 
 
 async def selesaikan_turnstile(page, percobaan):
-    """Tunggu auto-verifikasi Turnstile, lalu klik kotak centangnya dengan gerakan kursor bertahap."""
+    """Tunggu auto-verifikasi Turnstile, lalu klik frame Cloudflare secara langsung."""
     print("Terdeteksi Cloudflare Turnstile, menggulir ke widget...", flush=True)
     wadah = page.locator(".cf-turnstile").first
     if await wadah.count() > 0:
         await wadah.scroll_into_view_if_needed()
-    await page.wait_for_timeout(2000)
+    await page.wait_for_timeout(3000)
 
-    target_klik = await hitung_target_klik_turnstile(page)
-    indeks_klik = 0
+    sudah_ss_klik = False
 
-    for i in range(18):
+    for i in range(16):
         if await cek_token_turnstile(page):
             print("Cloudflare Turnstile TERPECAHKAN!", flush=True)
             await page.screenshot(path=f"vj_3_turnstile_coba{percobaan}.png", full_page=True)
             return True
 
-        # Beri kesempatan auto-verify ~4.5 detik dulu, lalu klik pada detik ke-4.5, 10.5, 16.5
-        if i in (3, 7, 11) and indeks_klik < len(target_klik):
-            tx, ty = target_klik[indeks_klik]
-            indeks_klik += 1
-            print(f"Menggerakkan kursor & mengklik Turnstile di ({tx:.1f}, {ty:.1f})...", flush=True)
-            await page.mouse.move(tx - 40, ty + 20, steps=8)
-            await page.wait_for_timeout(200)
-            await page.mouse.move(tx, ty, steps=12)
-            await page.wait_for_timeout(150)
-            await page.mouse.click(tx, ty)
+        if i in (2, 7, 11):
+            berhasil_klik = await klik_frame_turnstile(page)
+            if berhasil_klik and not sudah_ss_klik:
+                await page.wait_for_timeout(2000)
+                await page.screenshot(path=f"vj_3_turnstile_klik_coba{percobaan}.png", full_page=False)
+                sudah_ss_klik = True
+                continue
 
         await page.wait_for_timeout(1500)
 
