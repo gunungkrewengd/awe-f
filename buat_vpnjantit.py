@@ -1,5 +1,6 @@
 import asyncio
 import os
+from urllib.parse import urljoin
 from patchright.async_api import async_playwright
 from hcaptcha_challenger import AgentV, AgentConfig
 
@@ -14,7 +15,6 @@ async def bersihkan_iklan(page):
     """Hapus pop-up offerwall ('View a short ad') & banner melayang tanpa memblokir jaringan iklan."""
     await page.evaluate(
         """() => {
-            // Hapus Google Offerwall / Funding Choices ("I love You Guys :)")
             const selectorHapus = [
                 '.fc-ab-root',
                 '.fc-dialog-overlay',
@@ -37,12 +37,10 @@ async def bersihkan_iklan(page):
                 });
             }
 
-            // Buka kunci scroll halaman jika dikunci oleh pop-up
             document.documentElement.style.overflow = 'auto';
             document.body.style.overflow = 'auto';
             document.body.style.position = 'static';
 
-            // Sembunyikan banner sticky bawah jika menutupi tombol
             document.querySelectorAll('div, section, aside').forEach(el => {
                 const st = window.getComputedStyle(el);
                 if (st.position === 'fixed' && parseInt(st.zIndex || '0', 10) >= 100) {
@@ -64,20 +62,32 @@ async def bersihkan_iklan(page):
 
 
 async def klik_aman(page, locator, nama_langkah):
-    """Klik tombol/link dan lewati jika terpotong iklan layar penuh (#google_vignette)."""
+    """Klik tombol/link; jika gagal pindah halaman atau kena iklan vignette, langsung buka URL href-nya."""
     await bersihkan_iklan(page)
-    await locator.scroll_into_view_if_needed()
+    url_sebelum = page.url
     href = await locator.get_attribute("href")
-    await locator.click(force=True)
-    await page.wait_for_timeout(2500)
 
-    if "#google_vignette" in page.url and href:
-        print(f"[{nama_langkah}] Terkena iklan vignette, lanjut langsung ke tujuan...", flush=True)
-        tujuan = href if href.startswith("http") else f"https://www.vpnjantit.com/{href.lstrip('/')}"
+    try:
+        await locator.scroll_into_view_if_needed(timeout=5000)
+        await locator.click(force=True, timeout=5000)
+    except Exception as e:
+        print(f"[{nama_langkah}] Klik gagal ({e}), coba lanjut via href...", flush=True)
+
+    await page.wait_for_timeout(3000)
+
+    if (
+        href
+        and not href.startswith("#")
+        and not href.lower().startswith("javascript")
+        and (page.url == url_sebelum or "#google_vignette" in page.url)
+    ):
+        tujuan = urljoin(url_sebelum, href)
+        print(f"[{nama_langkah}] Belum berpindah ({page.url}), langsung buka: {tujuan}", flush=True)
         await page.goto(tujuan, wait_until="domcontentloaded", timeout=45000)
-        await page.wait_for_timeout(2500)
+        await page.wait_for_timeout(3000)
 
     await bersihkan_iklan(page)
+    print(f"[{nama_langkah}] URL sekarang: {page.url}", flush=True)
 
 
 async def navigasi_ke_form(page):
@@ -85,8 +95,8 @@ async def navigasi_ke_form(page):
     await page.goto(URL_AWAL, wait_until="domcontentloaded", timeout=45000)
     await page.wait_for_timeout(3000)
     await bersihkan_iklan(page)
+    print(f"URL awal termuat: {page.url}", flush=True)
 
-    # Jika di tampilan sempit/mobile, buka tombol menu garis tiga dulu
     menu_free_vpn = page.get_by_text("Free VPN", exact=True).first
     if not await menu_free_vpn.is_visible():
         tombol_menu = page.locator("header button, nav button").last
@@ -95,15 +105,24 @@ async def navigasi_ke_form(page):
             await page.wait_for_timeout(1000)
 
     print("2. Klik menu Free VPN -> Free SSH Tunnel...", flush=True)
+    try:
+        await menu_free_vpn.hover(timeout=3000)
+        await page.wait_for_timeout(500)
+    except Exception:
+        pass
     await menu_free_vpn.click(force=True)
     await page.wait_for_timeout(1000)
 
-    link_ssh = page.locator('a:has-text("Free SSH Tunnel")').first
+    link_ssh = page.locator('a:has-text("Free SSH Tunnel"):visible').first
+    if await link_ssh.count() == 0:
+        link_ssh = page.locator('a:has-text("Free SSH Tunnel"), a:has-text("SSH Tunnel")').first
     await klik_aman(page, link_ssh, "Free SSH Tunnel")
 
     print("3. Klik Select Indonesia...", flush=True)
-    tombol_id = page.locator('a:has-text("Select Indonesia"), button:has-text("Select Indonesia")').first
-    await tombol_id.wait_for(state="visible", timeout=25000)
+    tombol_id = page.locator(
+        'a:has-text("Select Indonesia"), button:has-text("Select Indonesia"), a[href*="indonesia" i]'
+    ).first
+    await tombol_id.wait_for(state="attached", timeout=25000)
     await klik_aman(page, tombol_id, "Select Indonesia")
     await page.screenshot(path="vj_1_daftar_server.png", full_page=False)
 
@@ -111,7 +130,7 @@ async def navigasi_ke_form(page):
     kartu_server = page.locator(f'div:has-text("{TARGET_HOST}")').filter(
         has=page.locator('a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")')
     ).last
-    await kartu_server.wait_for(state="visible", timeout=25000)
+    await kartu_server.wait_for(state="attached", timeout=25000)
 
     tombol_pilih_server = kartu_server.locator(
         'a:has-text("Create Username SSH Tunnel"), button:has-text("Create Username SSH Tunnel")'
