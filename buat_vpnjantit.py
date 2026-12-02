@@ -211,7 +211,7 @@ async def isi_input_aman(locator, teks):
 
 
 async def buka_halaman_form(page):
-    """Buka daftar server SSH Indonesia lalu klik Indonesia 9 agar sesi & widget hCaptcha selalu bersih."""
+    """Buka daftar server SSH Indonesia lalu klik Indonesia 9 agar sesi & widget selalu bersih."""
     print(f"Membuka daftar server Indonesia: {URL_SERVER_ID}", flush=True)
     await page.goto(URL_SERVER_ID, wait_until="domcontentloaded", timeout=45000)
     await page.wait_for_timeout(3000)
@@ -249,6 +249,35 @@ async def buka_halaman_form(page):
     return page.url
 
 
+async def periksa_form(page):
+    """Deteksi jenis CAPTCHA yang muncul di dalam formulir dan cetak info diagnostik non-iklan."""
+    return await page.evaluate(
+        """() => {
+            const userEl = document.querySelector('#cv-user, input[placeholder="myvpn123"], input[name*="user" i]');
+            const form = userEl ? userEl.closest('form') : document.querySelector('form');
+            const iframesNonIklan = Array.from(document.querySelectorAll('iframe'))
+                .map(f => f.src || '')
+                .filter(src => src && !src.includes('doubleclick.net') && !src.includes('googlesyndication.com'));
+
+            let jenis = 'none';
+            if (document.querySelector('.h-captcha, iframe[src*="hcaptcha.com"], textarea[name="h-captcha-response"]')) {
+                jenis = 'hcaptcha';
+            } else if (document.querySelector('.cf-turnstile, iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]')) {
+                jenis = 'turnstile';
+            } else if (document.querySelector('.g-recaptcha, iframe[src*="google.com/recaptcha"], textarea[name="g-recaptcha-response"]')) {
+                jenis = 'recaptcha';
+            }
+
+            return {
+                jenis_captcha: jenis,
+                iframes_non_iklan: iframesNonIklan,
+                form_text: form ? (form.innerText || '').trim().slice(0, 600) : '',
+                form_html: form ? form.innerHTML.replace(/\\s+/g, ' ').slice(0, 1500) : ''
+            };
+        }"""
+    )
+
+
 async def cek_token_hcaptcha(page):
     try:
         token = await page.evaluate(
@@ -260,6 +289,60 @@ async def cek_token_hcaptcha(page):
         return bool(token and len(token) > 20)
     except Exception:
         return False
+
+
+async def selesaikan_turnstile(page):
+    """Tunggu token Cloudflare Turnstile terisi otomatis, atau klik kotaknya jika diperlukan."""
+    print("Terdeteksi Cloudflare Turnstile, menunggu verifikasi...", flush=True)
+    for i in range(12):
+        token = await page.evaluate(
+            """() => {
+                const inp = document.querySelector('input[name="cf-turnstile-response"]');
+                return inp ? inp.value : '';
+            }"""
+        )
+        if token and len(token) > 20:
+            print("Cloudflare Turnstile TERPECAHKAN!", flush=True)
+            return True
+
+        if i in (2, 6):
+            try:
+                kotak = page.locator('.cf-turnstile, iframe[src*="challenges.cloudflare.com"]').first
+                box = await kotak.bounding_box()
+                if box:
+                    await page.mouse.click(box["x"] + 30, box["y"] + box["height"] / 2)
+                    print("Mengklik kotak Cloudflare Turnstile...", flush=True)
+            except Exception:
+                pass
+        await page.wait_for_timeout(1500)
+    return False
+
+
+async def kirim_form_dan_cek(page):
+    await bersihkan_iklan(page)
+    tombol_submit = page.locator(
+        'button:has-text("Create Username SSH Tunnel"), input[value*="Create Username" i], button[type="submit"]'
+    ).first
+    await tombol_submit.scroll_into_view_if_needed()
+    await tombol_submit.click(force=True)
+
+    await page.wait_for_timeout(8000)
+    await bersihkan_iklan(page)
+    await page.screenshot(path="vj_4_hasil.png", full_page=True)
+
+    teks_hasil = await page.inner_text("body")
+    print("\n=== CUPLIKAN HASIL HALAMAN ===", flush=True)
+    print(teks_hasil[:1800], flush=True)
+
+    rendah = teks_hasil.lower()
+    if (
+        "congratulation" in rendah
+        or "has been create" in rendah
+        or f"{USERNAME}-vpnjantit" in rendah
+        or "active until" in rendah
+    ):
+        return True
+    return False
 
 
 def buat_agent_config(api_key, target_model):
@@ -292,61 +375,62 @@ async def jalankan_satu_percobaan(browser, percobaan, api_key, target_model):
         await isi_input_aman(input_pass, PASSWORD)
         await page.wait_for_timeout(800)
 
-        # Pastikan iframe checkbox hCaptcha sudah muncul sebelum solver bekerja
-        iframe_cb = page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first
-        try:
-            await iframe_cb.wait_for(state="visible", timeout=15000)
-        except Exception:
-            info_form = await page.evaluate(
-                """() => {
-                    const iframes = Array.from(document.querySelectorAll('iframe')).map(f => f.src).filter(Boolean);
-                    const hdiv = document.querySelector('.h-captcha');
-                    return {
-                        ada_div_hcaptcha: Boolean(hdiv),
-                        iframes: iframes.slice(0, 8),
-                        cuplikan: (document.body.innerText || '').slice(0, 400)
-                    };
-                }"""
-            )
-            print(f"[Diagnostik] hCaptcha tidak muncul: {info_form}", flush=True)
-            raise
+        # Gulir sampai tombol Submit agar widget CAPTCHA (jika lazy-load) terpicu tampil
+        tombol_submit = page.locator(
+            'button:has-text("Create Username SSH Tunnel"), input[value*="Create Username" i]'
+        ).first
+        if await tombol_submit.count() > 0:
+            await tombol_submit.scroll_into_view_if_needed()
+        await page.wait_for_timeout(4000)
 
-        await iframe_cb.scroll_into_view_if_needed()
-        await page.wait_for_timeout(800)
+        info_form = await periksa_form(page)
+        jenis = info_form["jenis_captcha"]
+        print(f"[Form] Jenis CAPTCHA terdeteksi: {jenis}", flush=True)
+        print(f"[Form] Iframe non-iklan: {info_form['iframes_non_iklan']}", flush=True)
+        print(f"[Form] Teks form: {info_form['form_text']}", flush=True)
+        if jenis != "hcaptcha":
+            print(f"[Form] HTML form: {info_form['form_html']}", flush=True)
+
         await page.screenshot(path=f"vj_2_form_coba{percobaan}.png", full_page=True)
 
-        print(f"Memecahkan hCaptcha dengan Gemini AI Solver ({target_model})...", flush=True)
-        try:
-            agent_config = buat_agent_config(api_key, target_model)
-            agent = AgentV(page=page, agent_config=agent_config)
-            await agent.robotic_arm.click_checkbox()
-            await agent.wait_for_challenge()
-        except Exception as e:
-            print(f"Error saat proses solver hCaptcha: {e}", flush=True)
+        if jenis == "hcaptcha":
+            iframe_cb = page.locator('iframe[src*="hcaptcha.com"][src*="frame=checkbox"]').first
+            await iframe_cb.wait_for(state="visible", timeout=15000)
+            await iframe_cb.scroll_into_view_if_needed()
+            await page.wait_for_timeout(800)
 
-        await page.wait_for_timeout(2000)
-        await page.screenshot(path=f"vj_3_captcha_coba{percobaan}.png", full_page=True)
+            print(f"Memecahkan hCaptcha dengan Gemini AI Solver ({target_model})...", flush=True)
+            try:
+                agent_config = buat_agent_config(api_key, target_model)
+                agent = AgentV(page=page, agent_config=agent_config)
+                await agent.robotic_arm.click_checkbox()
+                await agent.wait_for_challenge()
+            except Exception as e:
+                print(f"Error saat proses solver hCaptcha: {e}", flush=True)
 
-        if await cek_token_hcaptcha(page):
-            print("hCaptcha TERPECAHKAN! Mengirim formulir...", flush=True)
-            await bersihkan_iklan(page)
-            tombol_submit = page.locator(
-                'button:has-text("Create Username SSH Tunnel"), input[value*="Create Username" i]'
-            ).first
-            await tombol_submit.scroll_into_view_if_needed()
-            await tombol_submit.click(force=True)
+            await page.wait_for_timeout(2000)
+            await page.screenshot(path=f"vj_3_captcha_coba{percobaan}.png", full_page=True)
 
-            await page.wait_for_timeout(8000)
-            await bersihkan_iklan(page)
-            await page.screenshot(path="vj_4_hasil.png", full_page=True)
+            if await cek_token_hcaptcha(page):
+                print("hCaptcha TERPECAHKAN! Mengirim formulir...", flush=True)
+                return await kirim_form_dan_cek(page)
 
-            teks_hasil = await page.inner_text("body")
-            print("\n=== CUPLIKAN HASIL HALAMAN ===", flush=True)
-            print(teks_hasil[:1500], flush=True)
-            return True
+            print(f"Token hCaptcha belum terisi pada percobaan ke-{percobaan}.", flush=True)
+            return False
 
-        print(f"Token hCaptcha belum terisi pada percobaan ke-{percobaan}.", flush=True)
-        return False
+        elif jenis == "turnstile":
+            if await selesaikan_turnstile(page):
+                return await kirim_form_dan_cek(page)
+            print("Cloudflare Turnstile belum berhasil diverifikasi.", flush=True)
+            return False
+
+        elif jenis == "recaptcha":
+            print("Terdeteksi Google reCAPTCHA (tidak didukung AI solver ini), lanjut percobaan berikutnya...", flush=True)
+            return False
+
+        else:
+            print("Tidak terdeteksi widget CAPTCHA di form, mencoba langsung klik tombol Create...", flush=True)
+            return await kirim_form_dan_cek(page)
 
     except Exception as e:
         print(f"Error pada percobaan ke-{percobaan}: {e}", flush=True)
@@ -373,9 +457,9 @@ async def main():
             for percobaan in range(1, MAX_COBA_CAPTCHA + 1):
                 sukses = await jalankan_satu_percobaan(browser, percobaan, api_key, target_model)
                 if sukses:
-                    print("\nSELESAI: Akun VPNJantit berhasil diproses!", flush=True)
+                    print("\nSELESAI: Akun VPNJantit berhasil dibuat!", flush=True)
                     return
-            raise SystemExit("GAGAL: hCaptcha belum berhasil dipecahkan setelah beberapa percobaan.")
+            raise SystemExit("GAGAL: Akun belum berhasil dibuat setelah beberapa percobaan.")
         finally:
             await browser.close()
 
